@@ -27,7 +27,7 @@ Reversible **host-RAM VBIOS overclocker** for the **NVIDIA Tesla P40** (`VEN_10D
 | Core clock ceiling (`P[0]` / `P[14]`) | `1531 MHz` | **`1911 MHz`** (stock VF curve max) |
 | Core OC offset range (`C[2][0]`) | `0..0 MHz` (locked) | **`-200..+400 MHz`** live via NVML |
 | Memory OC offset range (`C[2][2]`) | `0..0 MHz` (locked) | **`-500..+500 MHz`** live via NVML |
-| P0 Memory clock (`MCLK`) | `3615 MHz` (`7.23 Gbps`) | **`3616..5000 MHz`** (avoids P8 fallback; optional built-in `Timing[5]` strap) |
+| P0 Memory clock (`MCLK`) | `3615 MHz` (`7.23 Gbps`) | **`3616..5000 MHz`** (avoids P8 fallback; uses validated stock `Timing[3]`) |
 | Voltage cap (`VFE Equ[0]`) | `1068.75 mV` tapered | Flat deterministic cap **`800..1068 mV`** (+ boot voltage matched) |
 | Persistent boot power limit (`P[11][2]`) | `250 W` (`125..250 W`) | Configurable boot default **`100..249 W`** (`250 W` max stays available) |
 
@@ -87,15 +87,15 @@ Expect `STATE: OVERRIDE_CONFIRMED_FULL`.
 .\override.ps1 Apply -Profile unlock-1911 -MemMhz 3715 -Force
 python p40_bench.py --mem-mb 4096 --mem-iters 25
 
-# Optional: switch P[1][3] Samsung strap from Timing[3] (84/209/114/27) to built-in looser Timing[5] (88/220/120/28)
-.\override.ps1 Apply -Profile unlock-1911 -MemMhz 4200 -LooseMemTiming -Force
-
 # Optional: add a flat VFE Equ[0] hardware voltage cap (800..1068 mV)
 .\override.ps1 Apply -Profile unlock-1911 -MemMhz 4499 -VcapMv 950 -Force
 
 # Optional: bake a lower persistent boot power limit (100..249 W; max remains 250 W)
 .\override.ps1 Apply -Profile unlock-1911 -MemMhz 4499 -PowerW 150 -Force
 ```
+
+> [!CAUTION]
+> **Do NOT switch `P[1][3]` to unused `Timing[5]` (`@0x2DB7C: 0x03 → 0x05`).** Unlike GeForce GTX 1070 ROMs, Tesla P40 `Timing[5]` (`byte 51 = 0x00` vs `0x03` in `Timing[3]`) is unvalidated for the 24-chip clamshell bus and **hangs the GPU** (`nvidia-smi` stops responding until reboot). Keep stock `Timing[3]`.
 
 > [!NOTE]
 > `-MemMhz` accepts `3616..5000 MHz`. Values above `4499 MHz` append 3 boundary-extension patches (`C[3][11]`, `P[1][3].hi`, `P[1][4].lo`) to stay cleanly on `P[1][3]`. Always test incrementally and monitor both bandwidth linearity and bit errors.
@@ -115,6 +115,11 @@ Remove all `romOverride*` values on the P40 adapter and restart only the P40 dev
 .\override.ps1 Revert
 ```
 Confirm `.\override.ps1 Check` reports `STATE: STOCK`.
+
+If a GPU hangs or stops responding to `nvidia-smi`, clear the registry entries without restarting the driver, then reboot Windows:
+```powershell
+.\override.ps1 Revert -NoRestart
+```
 
 If a configuration ever causes a driver crash at startup, boot Windows into **Safe Mode**, open Administrator PowerShell/CMD, find the P40's class subkey (`0000`..`0009` matching `10DE:1B38`), and delete the override values:
 ```cmd
@@ -140,9 +145,11 @@ Measured on a single Tesla P40 (TCC mode, ECC disabled, active desktop-case airf
 | `4200` | `4201 MHz` | `343.88 GB/s` | `+17.5%` | `0` |
 | `4300` | `4303 MHz` | `353.11 GB/s` | `+20.7%` | `0` |
 | `4400` | `4398 MHz` | `361.90 GB/s` | `+23.7%` | `0` |
-| **`4499`** | **`4498 MHz`** | **`370.92 GB/s`** | **`+26.8%`** | **`0`** |
+| `4499` | `4498 MHz` | `370.92 GB/s` | `+26.8%` | `0` |
+| `4600` | `4608 MHz` | **`381.29 GB/s`** | **`+30.3%`** | `0` (12 GiB) |
+| `4700` | `4698 MHz` | `389.53 GB/s` | `+33.1%` | **`FAIL (112 mismatches)`** |
 
-Sustained thermal soak at `4498 MHz` (`18 GiB × 300` iters, `20.85 s`, **~7.73 TB** transferred): **`370.84 GB/s`**, `61°C` max core temp, **`0` bit errors**.
+At `4698 MHz` (`Timing[3]`), bandwidth stayed linear (`389.53 GB/s`) and SGEMM did not crash, yet the 12 GiB XOR test caught **112 silent bit flips** — illustrating why bit-exact integrity testing is essential with ECC disabled. For daily use, **`4499 MHz`** (`~200 MHz` margin below the error wall) passed a sustained thermal soak (`18 GiB × 300` iters, `20.85 s`, **~7.73 TB** transferred): **`370.84 GB/s`**, `61°C` max core temp, **`0` bit errors**.
 
 ### Power-efficiency curve (`4498 MHz` MCLK + `+150 MHz` core offset)
 | Power Limit | VRAM Bandwidth | Phase 1 SM / V / Temp | FP32 SGEMM | `L2_norm` |

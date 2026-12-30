@@ -42,8 +42,9 @@ PCI ROM chain: `img0 = 0xf200` (`code_type=0x00`), `img1 = 0x10800` (`code_type=
 | **VPState 2.0 `P[14]` `VPS[1]` & `VPS[3]`** | `0x2D77D`, `0x2D7CF` | `3062, 3062` (`1531 MHz`) | Raised to `3822` (`1911 MHz`). `VPS[0]`/`VPS[2]` remain `1303.5 MHz`. |
 | **Memory Clock Table `P[1][3]`** (`lo..hi`) | `0x2DB68..0x2DB6B` | `3351..4499 MHz` | Extended to `3351..5000 MHz` when `mem_mhz > 4499`. |
 | **Memory Clock Table `P[1][4]`** (`lo`) | `0x2DBEA..0x2DBEB` | `4500 MHz` | Shifted to `5001 MHz` when `mem_mhz > 4499` to avoid range overlap. |
-| **Samsung Timing Strap `P[1][3]` `sub0`** | `0x2DB7C` | `0x03` (`Timing[3]`) | `0x05` selects built-in looser `Timing[5]` (`88/220/120/28`). |
-| **Memory Timing Table `P[2]`** | `0x2DD0A` | `Timing[3]@0x2DDDC` | `Timing[3]`: `84/209/114/27`; `Timing[5]@0x2DE64`: `88/220/120/28`. |
+| **Samsung Timing Strap `P[1][3]` `sub0`** | `0x2DB7C` | `0x03` (`Timing[3]`) | Keep at `0x03`. `0x05` (`Timing[5]`, byte 51 = `0x00`) is unvalidated for P40 clamshell and hangs the GPU. |
+| **Memory Timing Table `P[2]`** | `0x2DD0A` | `Timing[3]@0x2DDDC` | `Timing[3]`: `84/209/114/27` (byte 51 = `0x03`); unused `Timing[5]@0x2DE64`: `88/220/120/28` (byte 51 = `0x00`, hangs GPU). |
+| **InfoROM / BBX Partition** | `0x38000..0x44FFF` | mutable | Contains NVIDIA `BBX`, `ECC`, `PBL`, etc. telemetry records updated across boots; excluded from diff verification by `verify_override.py`. |
 | **Power Policy 3.0 `P[11][2]`** (TGP, mW) | `0x302AE..0x302B9` | `125000 / 250000 / 250000` | `min / rated (boot default) / max`. |
 | **VoltRail `P[26][0]`** (`bootVoltage`, µV) | `0x04E5C..0x04E5F` | `1,000,000 µV` | `altRelLimit` index at `0x04E61` is `0xFF` (disabled). |
 | **VFE Table 3.0 `P[8]` `Equ[0]`** (`V_relLimit`) | `0x2F030..0x2F03F` | `1e6, 1.06875e6, 1.15640625e6, -1718.75` | 4× LE `float32` µV: `outRangeMin, outRangeMax, c0, c1` (per °C). |

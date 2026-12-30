@@ -42,6 +42,8 @@ P40_P1_3_LO_OFF = 0x0002DB68
 P40_P1_3_HI_OFF = 0x0002DB6A
 P40_P1_4_LO_OFF = 0x0002DBEA
 P40_P1_3_TIMING_STRAP_OFF = 0x0002DB7C
+# Mutable InfoROM/BBX flash partition starts after the VBIOS/UEFI images (~0x38000)
+P40_INFOROM_START = 0x00038000
 
 STOCK_POWER_MIN_W = 125
 STOCK_POWER_RATED_W = 250
@@ -137,7 +139,6 @@ def build_profile_patches(
     profile: str,
     vcap_mv: int | None = None,
     mem_mhz: int | None = None,
-    loose_mem_timing: bool = False,
     power_w: int | None = None,
 ) -> list[PatchSpec]:
     vcap_mv = validate_vcap_mv(vcap_mv)
@@ -264,15 +265,6 @@ def build_profile_patches(
                     f"P[1][4] MCLK range lo {MEM_P1_4_STOCK_LO} -> {MEM_P1_4_EXT_LO} MHz",
                 ),
             ])
-    if loose_mem_timing:
-        patches.append(
-            PatchSpec(
-                P40_P1_3_TIMING_STRAP_OFF,
-                b"\x03",
-                b"\x05",
-                "P[1][3] Samsung timing strap Timing[3] -> Timing[5] (88/220/120/28)",
-            )
-        )
     if power_w is not None:
         pwr_mw = power_w * 1000
         if power_w >= STOCK_POWER_MIN_W:
@@ -360,6 +352,26 @@ def diff_ranges(baseline: bytes, live: bytes) -> list[tuple[int, bytes, bytes]]:
     return ranges
 
 
+def split_inforom_diffs(
+    diffs: list[tuple[int, bytes, bytes]],
+    inforom_start: int = P40_INFOROM_START,
+) -> tuple[list[tuple[int, bytes, bytes]], list[tuple[int, bytes, bytes]]]:
+    """Separate immutable VBIOS/table diffs (< inforom_start) from mutable InfoROM/BBX diffs."""
+    vbios_diffs = []
+    inforom_diffs = []
+    for off, sb, lb in diffs:
+        end = off + max(len(sb), len(lb))
+        if end <= inforom_start:
+            vbios_diffs.append((off, sb, lb))
+        elif off >= inforom_start:
+            inforom_diffs.append((off, sb, lb))
+        else:
+            cut = inforom_start - off
+            vbios_diffs.append((off, sb[:cut], lb[:cut]))
+            inforom_diffs.append((inforom_start, sb[cut:], lb[cut:]))
+    return vbios_diffs, inforom_diffs
+
+
 def expected_diffs_for_patches(patches: list[PatchSpec]) -> list[tuple[int, bytes, bytes]]:
     """Return sorted contiguous byte diffs produced by applying patches to stock."""
     out: list[tuple[int, bytes, bytes]] = []
@@ -440,10 +452,6 @@ def detect_mem_mhz_from_image(image: bytes) -> int | None:
     return None
 
 
-def detect_loose_mem_timing_from_image(image: bytes) -> bool:
-    return len(image) > P40_P1_3_TIMING_STRAP_OFF and image[P40_P1_3_TIMING_STRAP_OFF] == 0x05
-
-
 def detect_power_w_from_image(image: bytes) -> int | None:
     if len(image) < P40_TGP_RATED_OFF + 4:
         return None
@@ -460,7 +468,6 @@ def fmt_profile_label(
     profile: str,
     vcap_mv: int | None,
     mem_mhz: int | None = None,
-    loose_mem_timing: bool = False,
     power_w: int | None = None,
 ) -> str:
     extras = []
@@ -468,8 +475,6 @@ def fmt_profile_label(
         extras.append(f"vcap={vcap_mv} mV")
     if mem_mhz is not None:
         extras.append(f"mem={mem_mhz} MHz")
-    if loose_mem_timing:
-        extras.append("timing=T5-loose")
     if power_w is not None:
         extras.append(f"power={power_w} W")
     return f"{profile} ({', '.join(extras)})" if extras else profile
@@ -479,7 +484,6 @@ def _check_profile_match(
     profile: str,
     vcap_mv: int | None,
     mem_mhz: int | None,
-    loose_mem_timing: bool,
     power_w: int | None,
     p40_diffs: list[tuple[int, bytes, bytes]],
     gfx_limits: tuple[int, int] | None,
@@ -489,12 +493,12 @@ def _check_profile_match(
     default_power_mw: int | None,
     power_min_mw: int | None,
 ) -> tuple[str, int, str] | None:
-    patches = build_profile_patches(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+    patches = build_profile_patches(profile, vcap_mv, mem_mhz, power_w)
     if p40_diffs != expected_diffs_for_patches(patches):
         return None
 
     exp = expected_nvml_for_profile(profile)
-    label = fmt_profile_label(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+    label = fmt_profile_label(profile, vcap_mv, mem_mhz, power_w)
     if gfx_offset is None or mem_offset is None or gfx_limits is None or mem_limits is None:
         return "UNEXPECTED", 2, f"Image matches {label}, but NVML clock queries failed"
 
@@ -558,7 +562,6 @@ def classify_state(
     profile: str | None = None,
     vcap_mv: int | None = None,
     mem_mhz: int | None = None,
-    loose_mem_timing: bool = False,
     power_w: int | None = None,
     live_image: bytes | None = None,
 ) -> tuple[str, int, str]:
@@ -571,7 +574,6 @@ def classify_state(
             profile,
             vcap_mv,
             mem_mhz,
-            loose_mem_timing,
             power_w,
             p40_diffs,
             gfx_limits,
@@ -583,7 +585,7 @@ def classify_state(
         )
         if res is not None:
             return res
-        label = fmt_profile_label(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+        label = fmt_profile_label(profile, vcap_mv, mem_mhz, power_w)
         if not p40_diffs:
             return "UNEXPECTED", 2, f"Expected {label}, but live P40 image is stock (0 byte diffs)"
         return "UNEXPECTED", 2, f"Live P40 image diffs do not match {label} ({len(p40_diffs)} range(s))"
@@ -621,10 +623,6 @@ def classify_state(
         if detected_mem is not None:
             mems_to_try.append(detected_mem)
 
-    timings_to_try: list[bool] = [True] if loose_mem_timing else [False]
-    if not loose_mem_timing and live_image is not None and detect_loose_mem_timing_from_image(live_image):
-        timings_to_try.append(True)
-
     powers_to_try: list[int | None] = [None]
     if power_w is not None:
         powers_to_try = [power_w]
@@ -636,24 +634,22 @@ def classify_state(
     for cand_prof in SUPPORTED_PROFILES:
         for cand_vcap in vcaps_to_try:
             for cand_mem in mems_to_try:
-                for cand_loose in timings_to_try:
-                    for cand_pw in powers_to_try:
-                        res = _check_profile_match(
-                            cand_prof,
-                            cand_vcap,
-                            cand_mem,
-                            cand_loose,
-                            cand_pw,
-                            p40_diffs,
-                            gfx_limits,
-                            mem_limits,
-                            gfx_offset,
-                            mem_offset,
-                            default_power_mw,
-                            power_min_mw,
-                        )
-                        if res is not None:
-                            return res
+                for cand_pw in powers_to_try:
+                    res = _check_profile_match(
+                        cand_prof,
+                        cand_vcap,
+                        cand_mem,
+                        cand_pw,
+                        p40_diffs,
+                        gfx_limits,
+                        mem_limits,
+                        gfx_offset,
+                        mem_offset,
+                        default_power_mw,
+                        power_min_mw,
+                    )
+                    if res is not None:
+                        return res
 
     return "UNEXPECTED", 2, f"Unexpected P40 VBIOS byte diffs: {len(p40_diffs)} range(s)"
 
@@ -783,15 +779,14 @@ def cmd_build(
     profile: str,
     vcap_mv: int | None,
     mem_mhz: int | None,
-    loose_mem_timing: bool,
     power_w: int | None,
     rom_arg: str | None,
 ) -> int:
-    patches = build_profile_patches(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+    patches = build_profile_patches(profile, vcap_mv, mem_mhz, power_w)
     rom_path, raw = load_and_validate_baseline(rom_arg, patches)
     sha = hashlib.sha256(raw).hexdigest()
     entries = build_entries_from_patches(patches)
-    label = fmt_profile_label(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+    label = fmt_profile_label(profile, vcap_mv, mem_mhz, power_w)
     print(f"[BUILD] Profile         : {label}")
     print(f"[BUILD] Baseline ROM OK : {rom_path}")
     print(f"[BUILD] Baseline size   : {len(raw)} ({len(raw):#x})")
@@ -808,18 +803,16 @@ def cmd_emit_json(
     profile: str,
     vcap_mv: int | None,
     mem_mhz: int | None,
-    loose_mem_timing: bool,
     power_w: int | None,
     rom_arg: str | None,
 ) -> int:
-    patches = build_profile_patches(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+    patches = build_profile_patches(profile, vcap_mv, mem_mhz, power_w)
     load_and_validate_baseline(rom_arg, patches)
     entries = build_entries_from_patches(patches)
     obj = {
         "profile": profile,
         "vcap_mv": vcap_mv,
         "mem_mhz": mem_mhz,
-        "loose_mem_timing": loose_mem_timing,
         "power_w": power_w,
         "entries": [
             {
@@ -839,7 +832,6 @@ def cmd_verify(
     profile: str | None,
     vcap_mv: int | None,
     mem_mhz: int | None,
-    loose_mem_timing: bool,
     power_w: int | None,
     rom_arg: str | None,
 ) -> int:
@@ -847,7 +839,7 @@ def cmd_verify(
     validate_mem_mhz(mem_mhz)
     validate_power_w(power_w)
     patches = (
-        build_profile_patches(profile, vcap_mv, mem_mhz, loose_mem_timing, power_w)
+        build_profile_patches(profile, vcap_mv, mem_mhz, power_w)
         if profile is not None
         else None
     )
@@ -861,7 +853,7 @@ def cmd_verify(
     p40 = p40_hits[0]
     img = p40["image"]
     p40_size_ok = len(img) == P40_EXPECTED_SIZE
-    diffs = diff_ranges(p40_base, img)
+    diffs, inforom_diffs = split_inforom_diffs(diff_ranges(p40_base, img))
 
     print(f"[VERIFY] P40     : bus={p40['bus_id']} mode={p40['mode']} name={p40['name']} vbios={p40['vbios_version']}")
     print(f"[VERIFY] P40 ROM : size={len(img)} ({len(img):#x}) sha256={p40['sha256']}")
@@ -872,6 +864,8 @@ def cmd_verify(
         print(f"[VERIFY] P40 diffs vs baseline: {len(diffs)} contiguous range(s)")
         for off, stock_b, live_b in diffs:
             print(f"  @{off:#07x}..{off+len(stock_b)-1:#07x} ({len(live_b)} B): stock={stock_b.hex(' ')} -> live={live_b.hex(' ')}")
+    if inforom_diffs:
+        print(f"[VERIFY] Ignored {len(inforom_diffs)} mutable InfoROM/BBX diff range(s) >= {P40_INFOROM_START:#x}")
 
     if p40_size_ok:
         dw_p0 = struct.unpack_from("<I", img, P40_P0_CLK0_OFF)[0]
@@ -932,7 +926,6 @@ def cmd_verify(
         profile=profile,
         vcap_mv=vcap_mv,
         mem_mhz=mem_mhz,
-        loose_mem_timing=loose_mem_timing,
         power_w=power_w,
         live_image=img,
     )
@@ -948,7 +941,7 @@ def _make_synthetic_p40_rom() -> bytes:
     struct.pack_into("<HBBB", buf, bit_off + 6, 0x0100, 12, 6, 1)
     struct.pack_into("<BBHH", buf, bit_off + 12, 0x42, 2, 5, 0x26E)
     struct.pack_into("<IB", buf, 0x26E, 0x86022300, 0x00)
-    for p in build_profile_patches("unlock-1911", vcap_mv=950, mem_mhz=4600, loose_mem_timing=True, power_w=110):
+    for p in build_profile_patches("unlock-1911", vcap_mv=950, mem_mhz=4600, power_w=110):
         buf[p.offset : p.offset + len(p.stock_bytes)] = p.stock_bytes
     return bytes(buf)
 
@@ -970,18 +963,16 @@ def cmd_test(rom_arg: str | None) -> int:
         validate_rom_bytes(base, source_label="synthetic fixture")
         source = "synthetic in-memory fixture (no local .rom dump)"
 
-    for prof, vcap, mem, loose, pw, exp_count in (
-        ("readback", None, None, False, None, 1),
-        ("unlock-1911", None, None, False, None, 7),
-        ("unlock-1911", 1000, None, False, None, 8),
-        ("unlock-1911", 950, None, False, None, 9),
-        ("unlock-1911", None, 4499, False, None, 10),
-        ("unlock-1911", None, 4200, True, None, 11),
-        ("unlock-1911", None, 4499, False, 150, 11),
-        ("unlock-1911", None, 4600, False, None, 13),
-        ("unlock-1911", None, 4600, True, None, 14),
+    for prof, vcap, mem, pw, exp_count in (
+        ("readback", None, None, None, 1),
+        ("unlock-1911", None, None, None, 7),
+        ("unlock-1911", 1000, None, None, 8),
+        ("unlock-1911", 950, None, None, 9),
+        ("unlock-1911", None, 4499, None, 10),
+        ("unlock-1911", None, 4499, 150, 11),
+        ("unlock-1911", None, 4600, None, 13),
     ):
-        patches = build_profile_patches(prof, vcap, mem, loose, pw)
+        patches = build_profile_patches(prof, vcap, mem, pw)
         validate_rom_bytes(base, patches, source)
         entries = build_entries_from_patches(patches)
         assert len(entries) == exp_count
@@ -1011,10 +1002,9 @@ def cmd_test(rom_arg: str | None) -> int:
     assert classify_state(rb_diffs, True, (544, 1531), (50, -100, 100), (0, 0, 0))[0] == "OVERRIDE_CONFIRMED_FULL"
     assert classify_state(rb_diffs, True, (544, 1531), (0, 0, 0), (0, 0, 0))[0] == "OVERRIDE_IMAGE_ONLY"
 
-    u_img = _apply_patches(base, build_profile_patches("unlock-1911", mem_mhz=4600, loose_mem_timing=True, power_w=150))
+    u_img = _apply_patches(base, build_profile_patches("unlock-1911", mem_mhz=4600, power_w=150))
     u_diffs = diff_ranges(base, u_img)
     assert detect_mem_mhz_from_image(u_img) == 4600
-    assert detect_loose_mem_timing_from_image(u_img) is True
     assert detect_power_w_from_image(u_img) == 150
     assert classify_state(
         u_diffs, True, (544, 1911), (150, -200, 400), (0, -500, 500),
@@ -1023,8 +1013,18 @@ def cmd_test(rom_arg: str | None) -> int:
     assert classify_state(
         u_diffs, True, (544, 1911), (150, -200, 400), (0, -500, 500),
         mem_limits=(4600, 4600), default_power_mw=250000, power_min_mw=125000,
-        profile="unlock-1911", mem_mhz=4600, loose_mem_timing=True, power_w=150,
+        profile="unlock-1911", mem_mhz=4600, power_w=150,
     )[0] == "UNEXPECTED"
+
+    # InfoROM/BBX mutable region >= 0x38000 must be ignored cleanly
+    bbx_img = bytearray(u_img)
+    bbx_img[0x41480:0x41484] = b"\x04BBX"
+    v_only, inf_only = split_inforom_diffs(diff_ranges(base, bytes(bbx_img)))
+    assert len(inf_only) == 1 and v_only == u_diffs
+    assert classify_state(
+        v_only, True, (544, 1911), (150, -200, 400), (0, -500, 500),
+        mem_limits=(4600, 4600), default_power_mw=150000, power_min_mw=125000, live_image=bytes(bbx_img),
+    )[0] == "OVERRIDE_CONFIRMED_FULL"
 
     v_img = _apply_patches(base, build_profile_patches("unlock-1911", vcap_mv=950, power_w=110))
     v_diffs = diff_ranges(base, v_img)
@@ -1053,16 +1053,15 @@ def main() -> int:
     ap.add_argument("--profile", choices=SUPPORTED_PROFILES, default=None, help="Override profile name")
     ap.add_argument("--vcap-mv", type=int, default=None, help=f"Optional VFE Equ[0] voltage cap ({VCAP_MIN_MV}..{VCAP_MAX_MV} mV)")
     ap.add_argument("--mem-mhz", type=int, default=None, help=f"Optional P0 MCLK / Applications Clocks cap ({MEM_MIN_MHZ}..{MEM_MAX_MHZ} MHz)")
-    ap.add_argument("--loose-mem-timing", action="store_true", help="Switch P[1][3] Samsung timing strap Timing[3] -> Timing[5] (88/220/120/28)")
     ap.add_argument("--power-w", type=int, default=None, help=f"Optional P[11][2] boot default TGP ({POWER_MIN_W}..{POWER_MAX_W} W; max remains 250 W)")
     args = ap.parse_args()
 
     if args.build:
-        return cmd_build(args.profile or "readback", args.vcap_mv, args.mem_mhz, args.loose_mem_timing, args.power_w, args.rom)
+        return cmd_build(args.profile or "readback", args.vcap_mv, args.mem_mhz, args.power_w, args.rom)
     if args.emit_json:
-        return cmd_emit_json(args.profile or "readback", args.vcap_mv, args.mem_mhz, args.loose_mem_timing, args.power_w, args.rom)
+        return cmd_emit_json(args.profile or "readback", args.vcap_mv, args.mem_mhz, args.power_w, args.rom)
     if args.verify:
-        return cmd_verify(args.profile, args.vcap_mv, args.mem_mhz, args.loose_mem_timing, args.power_w, args.rom)
+        return cmd_verify(args.profile, args.vcap_mv, args.mem_mhz, args.power_w, args.rom)
     return cmd_test(args.rom)
 
 

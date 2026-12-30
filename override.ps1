@@ -5,7 +5,6 @@ param(
     [Nullable[int]]$VcapMv = $null,
     [Nullable[int]]$MemMhz = $null,
     [Nullable[int]]$PowerW = $null,
-    [switch]$LooseMemTiming,
     [string]$RomPath = '',
     [string]$InstanceId = '',
     [switch]$AllowUntestedDriver,
@@ -133,9 +132,6 @@ function Get-CommonArgs([bool]$IncludeDefaultProfile) {
     }
     if ($null -ne $PowerW) {
         $a += @('--power-w', "$PowerW")
-    }
-    if ($LooseMemTiming) {
-        $a += @('--loose-mem-timing')
     }
     return $a
 }
