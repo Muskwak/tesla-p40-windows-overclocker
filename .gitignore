@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+
+# Local GPU VBIOS dumps — never commit proprietary firmware images
+vbios_dumps/
+*.rom
+*.bin
+
+# Logs and temporary files
+*.log
+*.tmp
+*.json.tmp
